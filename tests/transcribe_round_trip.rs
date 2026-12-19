@@ -694,3 +694,191 @@ async fn ssrf_blocks_hostname_resolving_to_loopback() {
         "a hostname resolving to loopback must be blocked by the SSRF guard"
     );
 }
+
+// ── word confidence ─────────────────────────────────────────────────────────
+
+/// OpenAI's documented `json` reply with `logprobs` (`include[]=logprobs`).
+const LOGPROBS_REPLY: &str = include_str!("fixtures/transcription_logprobs.json");
+
+/// A backend for `model` against a mock upstream that answers every
+/// transcription with `reply`, provided the request matches `matcher`.
+async fn words_backend(
+    model: &str,
+    extra: Vec<(String, String)>,
+    matcher: impl Match + 'static,
+    reply: serde_json::Value,
+) -> Option<(MockServer, WasmBackend)> {
+    let Some(component) = component_path() else {
+        eprintln!("skipping: component not built (run `just build-component`)");
+        return None;
+    };
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/audio/transcriptions"))
+        .and(matcher)
+        .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let authority = server.address().to_string();
+    let mut headers = vec![
+        (SECRET.to_string(), "test-key".to_string()),
+        (BASE_URL.to_string(), format!("http://{authority}")),
+    ];
+    headers.extend(extra);
+    let backend = WasmBackend::new(&component, vec![authority], model.to_string(), headers)
+        .expect("load backend")
+        .permit_loopback_egress();
+    Some((server, backend))
+}
+
+fn ask(words: Option<serde_json::Value>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "audio_data": vec![0.0_f32; 1600], "sample_rate": 16000 });
+    if let Some(words) = words {
+        body["options"] = serde_json::json!({ "words": words });
+    }
+    body
+}
+
+fn reply() -> serde_json::Value {
+    serde_json::from_str(LOGPROBS_REPLY).unwrap()
+}
+
+/// A gpt-4o model asked for words: the API is asked for `logprobs` in `json`,
+/// and the reply carries `words` lined up with the transcript, each a `text`
+/// and a `confidence` in 0-1 and nothing else. The API gives no per-word
+/// guesses, so no word has alternatives.
+#[tokio::test]
+async fn asked_words_come_back_with_confidence_and_aligned() {
+    let Some((server, backend)) = words_backend(
+        "gpt-4o-transcribe",
+        Vec::new(),
+        BodyContains("name=\"include[]\"\r\n\r\nlogprobs\r\n"),
+        reply(),
+    )
+    .await
+    else {
+        return;
+    };
+    let (status, json) = backend
+        .transcribe_json(&ask(Some(serde_json::json!(true))))
+        .await
+        .unwrap();
+    assert_eq!(status, 200, "{json}");
+    let keys: Vec<&str> = json
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys.len(),
+        3,
+        "status, transcription and words only: {json}"
+    );
+    let text = json["transcription"].as_str().unwrap();
+    let words = json["words"].as_array().expect("words");
+    assert!(
+        words
+            .iter()
+            .map(|w| w["text"].as_str().unwrap())
+            .eq(text.split_whitespace())
+    );
+    assert!(words.iter().all(|w| {
+        let confidence = w["confidence"].as_f64().unwrap();
+        w.as_object().unwrap().len() == 2 && (0.0..=1.0).contains(&confidence)
+    }));
+    // The request also named the one format logprobs come in.
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&requests[0].body).contains("name=\"response_format\"\r\n\r\njson")
+    );
+}
+
+/// An old daemon never asks, and `false` or a value this backend does not
+/// know asks for nothing: the request carries no `include[]` and the reply is
+/// the plain transcript, byte for byte, even if the upstream volunteers
+/// `logprobs`.
+#[tokio::test]
+async fn not_asked_means_no_logprobs_and_no_words() {
+    for words in [
+        None,
+        Some(serde_json::json!(false)),
+        Some(serde_json::json!("raw")),
+    ] {
+        let Some((server, backend)) = words_backend(
+            "gpt-4o-transcribe",
+            Vec::new(),
+            NoBodyContains("include[]"),
+            reply(),
+        )
+        .await
+        else {
+            return;
+        };
+        let (status, body) = backend.transcribe_raw(&ask(words)).await.unwrap();
+        assert_eq!(status, 200);
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let expected = serde_json::to_vec(&serde_json::json!({
+            "status": "success",
+            "transcription": json["transcription"],
+        }))
+        .unwrap();
+        assert_eq!(body, expected, "{json}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(!String::from_utf8_lossy(&requests[0].body).contains("response_format"));
+    }
+}
+
+/// `whisper-1` returns no logprobs, and a custom model's server is unknown:
+/// neither is ever sent `include[]`, asked or not.
+#[tokio::test]
+async fn models_without_logprobs_are_never_asked() {
+    let cases = [
+        ("whisper-1", Vec::new()),
+        (
+            "other",
+            vec![(CUSTOM_MODEL.to_string(), "gpt-4o-transcribe".to_string())],
+        ),
+    ];
+    for (model, extra) in cases {
+        let Some((_server, backend)) =
+            words_backend(model, extra, NoBodyContains("include[]"), reply()).await
+        else {
+            return;
+        };
+        let (status, json) = backend
+            .transcribe_json(&ask(Some(serde_json::json!(true))))
+            .await
+            .unwrap();
+        assert_eq!(status, 200, "{model}: {json}");
+        assert!(json.get("words").is_none(), "{model}: {json}");
+    }
+}
+
+/// Logprobs that do not rebuild the transcript cost the words, never the
+/// transcript.
+#[tokio::test]
+async fn misaligned_logprobs_keep_the_transcript_and_drop_the_words() {
+    let mut bad = reply();
+    bad["text"] = serde_json::Value::String("Something else entirely.".to_string());
+    let Some((_server, backend)) = words_backend(
+        "gpt-4o-transcribe",
+        Vec::new(),
+        BodyContains("include[]"),
+        bad,
+    )
+    .await
+    else {
+        return;
+    };
+    let (status, json) = backend
+        .transcribe_json(&ask(Some(serde_json::json!(true))))
+        .await
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(
+        json,
+        serde_json::json!({ "status": "success", "transcription": "Something else entirely." })
+    );
+}

@@ -15,7 +15,10 @@
   version     = "0.2.1"
   kind        = "wasm"
   entrypoint  = "openai.wasm"
-  contract    = "v2"
+  # v5: the 4o models report how sure they are of each word. Super Voice 0.4.0
+  # is the first daemon to read it.
+  contract    = "v5"
+  product     = "super-voice"
   license     = "GPL-3.0-only"
   description = "Cloud speech-to-text via the OpenAI API."
 
@@ -125,6 +128,10 @@
 [[models]]
   name                = "gpt-4o-transcribe"
   accepts_context     = true
+  # When the daemon asks, each word comes back with its confidence: the
+  # probability of its least likely token, from the API's token logprobs. The
+  # API gives no per-word alternatives.
+  reports_word_confidence = true
   provider            = "openai"
   multilingual        = true
   primary_language    = "en"
@@ -192,6 +199,8 @@
 [[models]]
   name                = "gpt-4o-mini-transcribe"
   accepts_context     = true
+  # Word confidence from token logprobs, as on gpt-4o-transcribe above.
+  reports_word_confidence = true
   provider            = "openai"
   multilingual        = true
   primary_language    = "en"

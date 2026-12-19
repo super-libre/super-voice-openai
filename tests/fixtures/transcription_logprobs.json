@@ -1,0 +1,171 @@
+{
+  "text": "Hey, my knee is hurting and I want to see the doctor tomorrow ideally.",
+  "logprobs": [
+    {
+      "token": "Hey",
+      "logprob": -1.0415299,
+      "bytes": [
+        72,
+        101,
+        121
+      ]
+    },
+    {
+      "token": ",",
+      "logprob": -0.31,
+      "bytes": [
+        44
+      ]
+    },
+    {
+      "token": " my",
+      "logprob": -0.002,
+      "bytes": [
+        32,
+        109,
+        121
+      ]
+    },
+    {
+      "token": " knee",
+      "logprob": -0.45,
+      "bytes": [
+        32,
+        107,
+        110,
+        101,
+        101
+      ]
+    },
+    {
+      "token": " is",
+      "logprob": -0.0005,
+      "bytes": [
+        32,
+        105,
+        115
+      ]
+    },
+    {
+      "token": " hurting",
+      "logprob": -0.08,
+      "bytes": [
+        32,
+        104,
+        117,
+        114,
+        116,
+        105,
+        110,
+        103
+      ]
+    },
+    {
+      "token": " and",
+      "logprob": -0.001,
+      "bytes": [
+        32,
+        97,
+        110,
+        100
+      ]
+    },
+    {
+      "token": " I",
+      "logprob": -0.0002,
+      "bytes": [
+        32,
+        73
+      ]
+    },
+    {
+      "token": " want",
+      "logprob": -0.003,
+      "bytes": [
+        32,
+        119,
+        97,
+        110,
+        116
+      ]
+    },
+    {
+      "token": " to",
+      "logprob": -0.0001,
+      "bytes": [
+        32,
+        116,
+        111
+      ]
+    },
+    {
+      "token": " see",
+      "logprob": -0.01,
+      "bytes": [
+        32,
+        115,
+        101,
+        101
+      ]
+    },
+    {
+      "token": " the",
+      "logprob": -0.02,
+      "bytes": [
+        32,
+        116,
+        104,
+        101
+      ]
+    },
+    {
+      "token": " doctor",
+      "logprob": -0.004,
+      "bytes": [
+        32,
+        100,
+        111,
+        99,
+        116,
+        111,
+        114
+      ]
+    },
+    {
+      "token": " tomorrow",
+      "logprob": -0.06,
+      "bytes": [
+        32,
+        116,
+        111,
+        109,
+        111,
+        114,
+        114,
+        111,
+        119
+      ]
+    },
+    {
+      "token": " ideally",
+      "logprob": -0.9,
+      "bytes": [
+        32,
+        105,
+        100,
+        101,
+        97,
+        108,
+        108,
+        121
+      ]
+    },
+    {
+      "token": ".",
+      "logprob": -2.5,
+      "bytes": [
+        46
+      ]
+    }
+  ]
+}

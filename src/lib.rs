@@ -200,12 +200,227 @@ pub fn upstream_status_detail(endpoint: &str, status: u16, body: &[u8]) -> Strin
 /// # Errors
 /// Returns an error string if the body is not valid JSON or lacks the field.
 pub fn parse_transcript(bytes: &[u8]) -> Result<String, String> {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .map_err(|e| format!("parse: {e}"))?
+    parse_transcription(bytes, false).map(|(text, _)| text)
+}
+
+// ── word confidence (pure; host-compiled + unit-tested) ─────────────────────
+
+/// Whether the daemon asked for each word's confidence on this
+/// `/v1/transcribe`: `options.words` is `true`. Anything else, the field's
+/// absence included, asks for nothing.
+#[must_use]
+pub fn words_requested(request: &serde_json::Value) -> bool {
+    matches!(
+        request.get("options").and_then(|o| o.get("words")),
+        Some(serde_json::Value::Bool(true))
+    )
+}
+
+/// The API models documented to return token log probabilities with
+/// `include[]=logprobs`.
+const LOGPROB_MODELS: [&str; 3] = [
+    "gpt-4o-transcribe",
+    "gpt-4o-mini-transcribe",
+    "gpt-transcribe",
+];
+
+/// Whether to ask the API for `include[]=logprobs`.
+///
+/// Only for a model the manifest lists and OpenAI documents as returning them:
+/// one of [`LOGPROB_MODELS`], or a dated snapshot of one
+/// (`gpt-4o-mini-transcribe-2025-12-15`). Never for `whisper-1`, for the
+/// diarizing model (the API refuses `include` there), or for the `other`
+/// placeholders, whose server is unknown: an OpenAI-compatible server may
+/// reject a field it does not know, and that would cost the transcript.
+///
+/// `selected` is the manifest model the daemon chose, `model` the name sent
+/// upstream (see [`resolve_model`]).
+#[must_use]
+pub fn supports_logprobs(selected: &str, model: &str) -> bool {
+    if is_custom_placeholder(selected) {
+        return false;
+    }
+    LOGPROB_MODELS.iter().any(|base| {
+        model == *base
+            || model.strip_prefix(base).is_some_and(|rest| {
+                // A dated snapshot: `-YYYY-MM-DD`, nothing else.
+                rest.len() == 11
+                    && rest.starts_with('-')
+                    && rest[1..].chars().enumerate().all(|(i, c)| {
+                        if i == 4 || i == 7 {
+                            c == '-'
+                        } else {
+                            c.is_ascii_digit()
+                        }
+                    })
+            })
+    })
+}
+
+/// One word of a transcript with its raw confidence, as the contract's
+/// `words[]` carries it: `text` exactly as it appears in the transcript
+/// (punctuation attached), `confidence` in `[0, 1]`: the probability of the
+/// word's least likely token. The API gives no per-word alternatives, so a
+/// word never carries any.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub confidence: f64,
+}
+
+/// Whether `text` is written in a script that does not separate words with
+/// spaces (Chinese, Japanese, Thai and their neighbours). The contract sends no
+/// `words` for such a transcript, because a whitespace "word" there would be a
+/// whole clause.
+fn has_spaceless_script(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(u32::from(c),
+            0x0E00..=0x0EFF      // Thai, Lao
+            | 0x1000..=0x109F    // Myanmar
+            | 0x1780..=0x17FF    // Khmer
+            | 0x3040..=0x30FF    // Hiragana, Katakana
+            | 0x3400..=0x4DBF    // CJK extension A
+            | 0x4E00..=0x9FFF    // CJK unified ideographs
+            | 0xF900..=0xFAFF    // CJK compatibility ideographs
+            | 0x20000..=0x2FFFF) // CJK extensions B and later
+    })
+}
+
+/// Build the contract's `words` from the API's token log probabilities, by the
+/// weakest-token recipe.
+///
+/// `logprobs` is the response's `logprobs` array, each entry
+/// `{ "token": string, "logprob": number, "bytes": [number] }`. The tokens'
+/// bytes, concatenated, rebuild the transcript; the result must split at
+/// whitespace into exactly the words `text` splits into. Each word then gets
+/// `exp(min logprob)` over the tokens that cover it. A token covers a word when
+/// any of its bytes falls inside the word, so a token that carries only the
+/// first byte of a character split across tokens still counts. Tokens whose
+/// bytes in the word are only punctuation are left out, unless every token of
+/// the word is.
+///
+/// Returns `None` — send no words — whenever the confidences cannot be traced to
+/// the text: a missing or malformed entry, bytes that are not UTF-8, a rebuilt
+/// text that does not match, or a script without spaces. Words are advisory,
+/// so none of these fails the transcription.
+#[must_use]
+pub fn words_from_logprobs(text: &str, logprobs: &[serde_json::Value]) -> Option<Vec<Word>> {
+    if has_spaceless_script(text) {
+        return None;
+    }
+    // Rebuild the text byte by byte, remembering which token each byte came
+    // from.
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut owner: Vec<usize> = Vec::new();
+    let mut logprob: Vec<f64> = Vec::with_capacity(logprobs.len());
+    for (index, entry) in logprobs.iter().enumerate() {
+        let lp = entry.get("logprob")?.as_f64()?;
+        if !lp.is_finite() {
+            return None;
+        }
+        logprob.push(lp);
+        let token_bytes: Vec<u8> = match entry.get("bytes") {
+            Some(serde_json::Value::Array(values)) => values
+                .iter()
+                .map(|b| b.as_u64().and_then(|b| u8::try_from(b).ok()))
+                .collect::<Option<Vec<u8>>>()?,
+            // `bytes` is optional in the reference; the token's own text is the
+            // same bytes whenever it is whole characters.
+            None | Some(serde_json::Value::Null) => {
+                entry.get("token")?.as_str()?.as_bytes().to_vec()
+            }
+            Some(_) => return None,
+        };
+        owner.extend(std::iter::repeat_n(index, token_bytes.len()));
+        bytes.extend(token_bytes);
+    }
+    let rebuilt = std::str::from_utf8(&bytes).ok()?;
+    if !rebuilt.split_whitespace().eq(text.split_whitespace()) {
+        return None;
+    }
+
+    // Walk the rebuilt text's whitespace-separated words. The match above makes
+    // their texts the transcript's own.
+    let mut out = Vec::new();
+    let mut chars = rebuilt.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        // (token, carries a word character) for every token touching the word.
+        let mut tokens: Vec<(usize, bool)> = Vec::new();
+        let mut end = start;
+        while let Some(&(at, c)) = chars.peek() {
+            if c.is_whitespace() {
+                break;
+            }
+            let len = c.len_utf8();
+            let wordy = c.is_alphanumeric();
+            for &token in &owner[at..at + len] {
+                match tokens.iter_mut().find(|(t, _)| *t == token) {
+                    Some(seen) => seen.1 |= wordy,
+                    None => tokens.push((token, wordy)),
+                }
+            }
+            end = at + len;
+            chars.next();
+        }
+        let any_wordy = tokens.iter().any(|(_, wordy)| *wordy);
+        let weakest = tokens
+            .iter()
+            .filter(|(_, wordy)| *wordy || !any_wordy)
+            .map(|(token, _)| logprob[*token])
+            .fold(f64::INFINITY, f64::min);
+        out.push(Word {
+            text: rebuilt[start..end].to_string(),
+            confidence: weakest.exp().clamp(0.0, 1.0),
+        });
+    }
+    Some(out)
+}
+
+/// Read an OpenAI transcription response: the transcript, plus its words when
+/// `want_words` and the response carries usable `logprobs`.
+///
+/// # Errors
+/// Returns an error string if the body is not valid JSON or lacks `text`. A
+/// problem with `logprobs` is never an error: it only means no words.
+pub fn parse_transcription(
+    bytes: &[u8],
+    want_words: bool,
+) -> Result<(String, Option<Vec<Word>>), String> {
+    let value =
+        serde_json::from_slice::<serde_json::Value>(bytes).map_err(|e| format!("parse: {e}"))?;
+    let text = value
         .get("text")
         .and_then(|v| v.as_str())
         .map(String::from)
-        .ok_or_else(|| "no_text_field".to_string())
+        .ok_or_else(|| "no_text_field".to_string())?;
+    let words = if want_words {
+        value
+            .get("logprobs")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|logprobs| words_from_logprobs(&text, logprobs))
+    } else {
+        None
+    };
+    Ok((text, words))
+}
+
+/// The `200` body of `/v1/transcribe`: the transcript, and — when there are
+/// words — `words: [{text, confidence}]` beside it. Without words the body is
+/// exactly what it was before word confidence existed.
+#[must_use]
+pub fn transcribe_success_json(text: &str, words: Option<&[Word]>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "status": "success", "transcription": text });
+    if let Some(words) = words {
+        body["words"] = words
+            .iter()
+            .map(|w| serde_json::json!({ "text": w.text, "confidence": w.confidence }))
+            .collect();
+    }
+    body
 }
 
 /// Encode f32 samples as a 16-bit PCM mono WAV (mirrors the daemon's
@@ -306,12 +521,19 @@ fn fold_context(prompt: Option<&str>, terms: &[String]) -> Option<String> {
 
 /// Build a `multipart/form-data` body with `model`, an optional `language`, an
 /// optional `prompt`, and `file` (audio.wav).
+///
+/// With `include_logprobs`, it also asks for the tokens' log probabilities:
+/// `include[]` = `logprobs`, with `response_format` = `json`, the one format
+/// the API returns them in. Without it the body is byte for byte what it was
+/// before word confidence existed, so a request the daemon did not ask words
+/// for is unchanged.
 #[must_use]
 pub fn build_multipart(
     boundary: &str,
     model: &str,
     language: Option<&str>,
     prompt: Option<&str>,
+    include_logprobs: bool,
     wav: &[u8],
 ) -> Vec<u8> {
     let mut body = Vec::new();
@@ -330,6 +552,16 @@ pub fn build_multipart(
         body.extend_from_slice(b"Content-Disposition: form-data; name=\"prompt\"\r\n\r\n");
         body.extend_from_slice(prompt.as_bytes());
         body.extend_from_slice(b"\r\n");
+    }
+    if include_logprobs {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n",
+        );
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"include[]\"\r\n\r\nlogprobs\r\n",
+        );
     }
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
@@ -661,6 +893,272 @@ mod tests {
     };
     use base64::Engine as _;
 
+    // ── word confidence ─────────────────────────────────────────────────────
+
+    mod words {
+        use super::super::{
+            Word, build_multipart, parse_transcription, supports_logprobs, transcribe_success_json,
+            words_from_logprobs, words_requested,
+        };
+        use serde_json::json;
+
+        /// The shape of OpenAI's documented example (`include[]=logprobs`,
+        /// `response_format=json`): `text` plus one `{token, logprob, bytes}`
+        /// per token. The first entry is the reference's own; the rest are
+        /// made up to complete the sentence.
+        const DOCS: &[u8] = include_bytes!("../tests/fixtures/transcription_logprobs.json");
+        /// A character split across two tokens (`é` as `0xC3` + `0xA9`), a dash
+        /// standing alone as a word, and a word's last character as its own
+        /// multibyte token.
+        const MULTIBYTE: &[u8] =
+            include_bytes!("../tests/fixtures/transcription_logprobs_multibyte.json");
+
+        fn close(a: f64, b: f64) -> bool {
+            (a - b).abs() < 1e-9
+        }
+
+        fn entry(token: &str, logprob: f64) -> serde_json::Value {
+            json!({ "token": token, "logprob": logprob, "bytes": token.as_bytes() })
+        }
+
+        #[test]
+        fn the_documented_response_gives_one_word_per_whitespace_word() {
+            let (text, words) = parse_transcription(DOCS, true).unwrap();
+            let words = words.expect("words");
+            assert!(
+                words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .eq(text.split_whitespace()),
+                "the contract's alignment rule"
+            );
+            // `Hey,`: the comma is its own, less likely token, and only
+            // punctuation, so the word is scored by `Hey` alone.
+            assert_eq!(words[0].text, "Hey,");
+            assert!(close(words[0].confidence, (-1.041_529_9_f64).exp()));
+            // `ideally.`: same, the full stop's -2.5 does not count.
+            let last = words.last().unwrap();
+            assert_eq!(last.text, "ideally.");
+            assert!(close(last.confidence, (-0.9_f64).exp()));
+            // A leading space in a token is not part of the word either.
+            assert_eq!(words[2].text, "knee");
+            assert!(close(words[2].confidence, (-0.45_f64).exp()));
+            assert!(words.iter().all(|w| (0.0..=1.0).contains(&w.confidence)));
+        }
+
+        #[test]
+        fn a_character_split_across_tokens_takes_the_weaker_of_them() {
+            let (_, words) = parse_transcription(MULTIBYTE, true).unwrap();
+            let words = words.expect("words");
+            let texts: Vec<&str> = words.iter().map(|w| w.text.as_str()).collect();
+            assert_eq!(texts, ["Café", "—", "olé"]);
+            // `Caf` (-0.05), the first byte of `é` (-1.6), its second (-0.02):
+            // the token holding only the first byte still counts.
+            assert!(close(words[0].confidence, (-1.6_f64).exp()));
+            // A word made only of punctuation gets its own tokens' confidence.
+            assert!(close(words[1].confidence, (-0.7_f64).exp()));
+            assert!(close(words[2].confidence, (-0.2_f64).exp()));
+        }
+
+        #[test]
+        fn the_weakest_word_token_wins() {
+            let words = words_from_logprobs(
+                "Kokoro build",
+                &[
+                    entry("Ko", -0.01),
+                    entry("koro", -1.2),
+                    entry(" build", -0.05),
+                ],
+            )
+            .unwrap();
+            assert_eq!(
+                words,
+                vec![
+                    Word {
+                        text: "Kokoro".into(),
+                        confidence: (-1.2_f64).exp()
+                    },
+                    Word {
+                        text: "build".into(),
+                        confidence: (-0.05_f64).exp()
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn a_positive_logprob_is_clamped_to_one() {
+            let words = words_from_logprobs("yes", &[entry("yes", 0.3)]).unwrap();
+            assert!(close(words[0].confidence, 1.0));
+        }
+
+        #[test]
+        fn bytes_default_to_the_token_text() {
+            let words = words_from_logprobs(
+                "hello world",
+                &[
+                    json!({ "token": "hello", "logprob": -0.1 }),
+                    json!({ "token": " world", "logprob": -0.2, "bytes": null }),
+                ],
+            )
+            .unwrap();
+            assert_eq!(words.len(), 2);
+            assert!(close(words[1].confidence, (-0.2_f64).exp()));
+        }
+
+        /// Words that do not rebuild the transcript are dropped, and only
+        /// the words: the transcript still comes back.
+        #[test]
+        fn tokens_that_do_not_rebuild_the_text_give_no_words() {
+            let body = json!({
+                "text": "hello there",
+                "logprobs": [entry("hello", -0.1), entry(" world", -0.1)],
+            });
+            let (text, words) =
+                parse_transcription(&serde_json::to_vec(&body).unwrap(), true).unwrap();
+            assert_eq!(text, "hello there");
+            assert_eq!(words, None);
+
+            // Bytes that are not UTF-8 once joined.
+            assert_eq!(
+                words_from_logprobs(
+                    "ab",
+                    &[json!({ "token": "a", "logprob": -0.1, "bytes": [97, 195] })]
+                ),
+                None
+            );
+            // A byte out of range, a missing or non-finite logprob.
+            assert_eq!(
+                words_from_logprobs(
+                    "a",
+                    &[json!({ "token": "a", "logprob": -0.1, "bytes": [300] })]
+                ),
+                None
+            );
+            assert_eq!(words_from_logprobs("a", &[json!({ "token": "a" })]), None);
+            assert_eq!(
+                words_from_logprobs("a", &[json!({ "token": "a", "logprob": "x" })]),
+                None
+            );
+        }
+
+        /// Whitespace the API trims, or doubles, does not change the words.
+        #[test]
+        fn whitespace_differences_alone_still_line_up() {
+            let words =
+                words_from_logprobs("hi there", &[entry(" hi", -0.1), entry("  there ", -0.2)])
+                    .unwrap();
+            assert!(
+                words
+                    .iter()
+                    .map(|w| w.text.as_str())
+                    .eq("hi there".split_whitespace())
+            );
+        }
+
+        #[test]
+        fn a_transcript_without_spaces_between_words_gives_no_words() {
+            assert_eq!(
+                words_from_logprobs("你好世界", &[entry("你好世界", -0.1)]),
+                None
+            );
+            assert_eq!(
+                words_from_logprobs("こんにちは", &[entry("こんにちは", -0.1)]),
+                None
+            );
+            assert_eq!(words_from_logprobs("สวัสดี", &[entry("สวัสดี", -0.1)]), None);
+        }
+
+        #[test]
+        fn an_empty_transcript_has_an_empty_word_list() {
+            assert_eq!(words_from_logprobs("", &[]), Some(Vec::new()));
+        }
+
+        #[test]
+        fn words_are_read_only_when_asked_for() {
+            let (_, words) = parse_transcription(DOCS, false).unwrap();
+            assert_eq!(words, None);
+            // Asked, but the reply carries no `logprobs`.
+            let (_, words) = parse_transcription(br#"{"text":"hi"}"#, true).unwrap();
+            assert_eq!(words, None);
+        }
+
+        #[test]
+        fn only_true_asks_for_words() {
+            assert!(words_requested(&json!({ "options": { "words": true } })));
+            assert!(!words_requested(&json!({ "options": { "words": false } })));
+            assert!(!words_requested(&json!({ "options": { "words": "raw" } })));
+            assert!(!words_requested(
+                &json!({ "options": { "words": "calibrated" } })
+            ));
+            assert!(!words_requested(
+                &json!({ "options": { "words": "scores" } })
+            ));
+            assert!(!words_requested(&json!({ "options": { "words": 1 } })));
+            assert!(!words_requested(&json!({ "options": {} })));
+            assert!(!words_requested(&json!({ "audio_data": [] })));
+        }
+
+        #[test]
+        fn only_the_documented_models_are_asked_for_logprobs() {
+            for model in [
+                "gpt-4o-transcribe",
+                "gpt-4o-mini-transcribe",
+                "gpt-transcribe",
+                "gpt-4o-mini-transcribe-2025-12-15",
+            ] {
+                assert!(supports_logprobs(model, model), "{model}");
+            }
+            for model in [
+                "whisper-1",
+                "gpt-4o-transcribe-diarize",
+                "gpt-live-transcribe",
+                "gpt-4o-transcribe-latest",
+                "gpt-4o-transcribe-2025-1-15x",
+            ] {
+                assert!(!supports_logprobs(model, model), "{model}");
+            }
+            // The placeholders' server is unknown, whatever name it is given.
+            assert!(!supports_logprobs("other", "gpt-4o-transcribe"));
+            assert!(!supports_logprobs("other-realtime", "gpt-4o-transcribe"));
+        }
+
+        #[test]
+        fn the_multipart_asks_for_logprobs_in_json_only_when_told() {
+            let with = build_multipart("B", "gpt-4o-transcribe", None, None, true, b"WAV");
+            let text = String::from_utf8_lossy(&with);
+            assert!(text.contains("name=\"include[]\"\r\n\r\nlogprobs\r\n"));
+            assert!(text.contains("name=\"response_format\"\r\n\r\njson\r\n"));
+            // Still ends with the file and the closing boundary.
+            assert!(text.ends_with("WAV\r\n--B--\r\n"));
+
+            let without = build_multipart("B", "gpt-4o-transcribe", None, None, false, b"WAV");
+            let text = String::from_utf8_lossy(&without);
+            assert!(!text.contains("include[]"));
+            assert!(!text.contains("response_format"));
+        }
+
+        #[test]
+        fn the_success_body_carries_words_only_when_there_are_some() {
+            let plain = transcribe_success_json("hi", None);
+            assert_eq!(plain, json!({ "status": "success", "transcription": "hi" }));
+
+            let words = [Word {
+                text: "hi".into(),
+                confidence: 0.5,
+            }];
+            let with = transcribe_success_json("hi", Some(&words));
+            assert_eq!(
+                with,
+                json!({
+                    "status": "success",
+                    "transcription": "hi",
+                    "words": [{ "text": "hi", "confidence": 0.5 }],
+                })
+            );
+        }
+    }
+
     /// The canonical values the daemon injects: scheme present, no trailing
     /// slash, path preserved verbatim.
     #[test]
@@ -895,7 +1393,7 @@ mod tests {
 
     #[test]
     fn build_multipart_frames_model_and_file() {
-        let body = build_multipart("BOUNDARY", "whisper-1", None, None, b"WAVDATA");
+        let body = build_multipart("BOUNDARY", "whisper-1", None, None, false, b"WAVDATA");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("--BOUNDARY\r\n"));
         assert!(text.contains("name=\"model\""));
@@ -911,7 +1409,7 @@ mod tests {
 
     #[test]
     fn build_multipart_includes_language_when_present() {
-        let body = build_multipart("BOUNDARY", "whisper-1", Some("es"), None, b"WAVDATA");
+        let body = build_multipart("BOUNDARY", "whisper-1", Some("es"), None, false, b"WAVDATA");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("name=\"language\""));
         assert!(text.contains("\r\n\r\nes\r\n"));
@@ -924,6 +1422,7 @@ mod tests {
             "whisper-1",
             None,
             Some("main branch, kubectl"),
+            false,
             b"WAVDATA",
         );
         let text = String::from_utf8_lossy(&body);
@@ -932,7 +1431,7 @@ mod tests {
 
         // An empty prompt is no prompt: the field is omitted rather than sent
         // blank, which is a different request.
-        let empty = build_multipart("BOUNDARY", "whisper-1", None, Some(""), b"WAVDATA");
+        let empty = build_multipart("BOUNDARY", "whisper-1", None, Some(""), false, b"WAVDATA");
         assert!(!String::from_utf8_lossy(&empty).contains("name=\"prompt\""));
     }
 
