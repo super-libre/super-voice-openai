@@ -1,0 +1,55 @@
+{
+  "text": "Café — olé",
+  "logprobs": [
+    {
+      "token": "Caf",
+      "logprob": -0.05,
+      "bytes": [
+        67,
+        97,
+        102
+      ]
+    },
+    {
+      "token": "�",
+      "logprob": -1.6,
+      "bytes": [
+        195
+      ]
+    },
+    {
+      "token": "�",
+      "logprob": -0.02,
+      "bytes": [
+        169
+      ]
+    },
+    {
+      "token": " —",
+      "logprob": -0.7,
+      "bytes": [
+        32,
+        226,
+        128,
+        148
+      ]
+    },
+    {
+      "token": " ol",
+      "logprob": -0.2,
+      "bytes": [
+        32,
+        111,
+        108
+      ]
+    },
+    {
+      "token": "é",
+      "logprob": -0.01,
+      "bytes": [
+        195,
+        169
+      ]
+    }
+  ]
+}

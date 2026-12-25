@@ -20,8 +20,9 @@ wit_bindgen::generate!({
 });
 
 use crate::{
-    DEFAULT_BASE_URL, build_multipart, context_prompt, encode_wav, endpoint_url, needs_api_key,
-    parse_base, parse_transcript, resolve_model, unreachable_detail, upstream_status_detail,
+    DEFAULT_BASE_URL, Word, build_multipart, context_prompt, encode_wav, endpoint_url,
+    needs_api_key, parse_base, parse_transcription, resolve_model, supports_logprobs,
+    transcribe_success_json, unreachable_detail, upstream_status_detail, words_requested,
 };
 
 use exports::wasi::http::incoming_handler::Guest;
@@ -150,18 +151,24 @@ fn transcribe(request: &IncomingRequest) -> (u16, Vec<u8>) {
         crate::header(&entries, "x-voice-vocabulary").as_deref(),
     );
 
+    // Per-word confidence, only when the daemon asked for it and the model can
+    // give it: the API's token log probabilities, grouped into words. An old
+    // daemon never asks, so its requests and responses are unchanged.
+    let logprobs = words_requested(&req) && supports_logprobs(&selected, &model);
+
     match call_openai(
         &base_url,
         api_key.as_deref(),
         &model,
         language,
         prompt.as_deref(),
+        logprobs,
         &audio,
         sample_rate,
     ) {
-        Ok(text) => (
+        Ok((text, words)) => (
             200,
-            to_vec(&serde_json::json!({ "status": "success", "transcription": text })),
+            to_vec(&transcribe_success_json(&text, words.as_deref())),
         ),
         Err(detail) => (
             502,
@@ -172,19 +179,23 @@ fn transcribe(request: &IncomingRequest) -> (u16, Vec<u8>) {
     }
 }
 
-/// Send the audio to OpenAI's transcription API and return the text.
+/// Send the audio to OpenAI's transcription API and return the text, with its
+/// words when `logprobs` asked the API for token log probabilities and they
+/// line up with the text.
+#[allow(clippy::too_many_arguments)]
 fn call_openai(
     base_url: &str,
     api_key: Option<&str>,
     model: &str,
     language: Option<&str>,
     prompt: Option<&str>,
+    logprobs: bool,
     audio: &[f32],
     sample_rate: u32,
-) -> Result<String, String> {
+) -> Result<(String, Option<Vec<Word>>), String> {
     let wav = encode_wav(audio, sample_rate);
     let boundary = "----superstt7MA4YWxkTrZu0gW";
-    let multipart = build_multipart(boundary, model, language, prompt, &wav);
+    let multipart = build_multipart(boundary, model, language, prompt, logprobs, &wav);
     let (https, authority, prefix) = parse_base(base_url);
     let scheme = if https { Scheme::Https } else { Scheme::Http };
     let path = format!("{prefix}/audio/transcriptions");
@@ -260,8 +271,8 @@ fn call_openai(
         return Err(upstream_status_detail(&endpoint, status, &bytes));
     }
 
-    // OpenAI response: { "text": "…" }
-    parse_transcript(&bytes).map_err(|e| {
+    // OpenAI response: { "text": "…" }, plus `logprobs` when asked for.
+    parse_transcription(&bytes, logprobs).map_err(|e| {
         format!("{endpoint} replied without a transcript ({e}). It may not be an OpenAI-compatible transcription endpoint.")
     })
 }
